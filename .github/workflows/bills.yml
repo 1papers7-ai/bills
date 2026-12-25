@@ -1,0 +1,85 @@
+# 3시간마다 열린국회정보에서 대표발의 법안을 가져와 bills.json으로 저장합니다.
+# 인증키는 이 파일에 적지 말고 저장소의 Settings > Secrets에 ASSEMBLY_KEY로 넣으세요.
+name: 법안 업데이트
+
+on:
+  schedule:
+    - cron: '17 */3 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  update:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: 법안 가져오기
+        env:
+          ASSEMBLY_KEY: ${{ secrets.ASSEMBLY_KEY }}
+          MEMBER: 임문영
+          AGE: '22'
+        run: |
+          cat > /tmp/bills.py <<'PY'
+          import json, os, sys, time, urllib.parse, urllib.request
+
+          key, member = os.environ.get('ASSEMBLY_KEY', '').strip(), os.environ['MEMBER']
+          base = os.environ.get('API_BASE', 'https://open.assembly.go.kr') + '/portal/openapi/'
+          keep = ['BILL_NAME', 'DETAIL_LINK', 'COMMITTEE', 'PROPOSE_DT', 'RST_PROPOSER', 'PROC_RESULT', 'PROC_DT', 'LAW_PROC_DT',
+                  'LAW_PRESENT_DT', 'LAW_SUBMIT_DT', 'CMT_PROC_DT', 'CMT_PRESENT_DT', 'COMMITTEE_DT']
+          if not key:
+              sys.exit('Settings > Secrets and variables > Actions에 ASSEMBLY_KEY를 넣어주세요.')
+
+          def ask(service, **params):
+              query = urllib.parse.urlencode({'KEY': key, 'Type': 'json', 'pSize': 100, **params})
+              request = urllib.request.Request(base + service + '?' + query, headers={'User-Agent': 'Mozilla/5.0 (compatible; bill-dashboard/1.0)'})
+              reason = ''
+              for wait in (10, 30, 60, 120, 0):
+                  try:
+                      with urllib.request.urlopen(request, timeout=30) as response:
+                          return json.loads(response.read().decode('utf-8'))
+                  except Exception as e:
+                      reason = type(e).__name__ + ' ' + str(getattr(e, 'code', ''))  # 주소에 키가 있으므로 전체 오류는 출력하지 않음
+                      time.sleep(0 if os.environ.get('NO_WAIT') else wait)
+              # 국회 서버는 해외 서버의 연결을 받지 않을 때가 있음. 하루 안에 성공한 적이 있으면 다음 차례에 다시 시도
+              try:
+                  with open('bills.json', encoding='utf-8') as f:
+                      recent = time.time() - json.load(f)['updated'] / 1000 < 86400
+              except Exception:
+                  recent = False
+              print('::warning::열린국회정보에 연결하지 못했습니다: ' + reason)
+              sys.exit(0 if recent else 1)
+
+          rows, total, page = [], 1, 1
+          while len(rows) < total and page <= 10:
+              body = ask('nzmimeepazxkubdpn', pIndex=page, AGE=os.environ['AGE'], PROPOSER=member).get('nzmimeepazxkubdpn')
+              if not body:
+                  sys.exit('법안을 받지 못했습니다. 인증키가 맞는지 확인해 주세요.')
+              total = body[0]['head'][0]['list_total_count']
+              rows += body[1]['row']
+              page += 1
+
+          bills = []
+          for row in rows:
+              bill = {k: row[k] for k in keep if row.get(k)}
+              bill['partners'] = len(row['PUBL_PROPOSER'].split(',')) if row.get('PUBL_PROPOSER') else 0
+              # 본회의를 통과한 법안은 정부이송일과 공포일도 확인
+              if '가결' in (row.get('PROC_RESULT') or ''):
+                  after = ask('ALLBILLV2', pIndex=1, ERACO='제' + os.environ['AGE'] + '대', BILL_NO=row['BILL_NO']).get('ALLBILLV2')
+                  if after:
+                      bill['CHECKED'] = '1'
+                      bill.update({k: after[1]['row'][0][k] for k in ('GVRN_TRSF_DT', 'PROM_DT') if after[1]['row'][0].get(k)})
+              bills.append(bill)
+          with open('bills.json', 'w', encoding='utf-8') as f:
+              json.dump({'name': member, 'total': total, 'updated': int(time.time() * 1000), 'rows': bills}, f, ensure_ascii=False, indent=1)
+          print(f'{member} 대표발의 {total}건 저장')
+          PY
+          python3 /tmp/bills.py
+      - name: 저장
+        run: |
+          git config user.name 'bill-updater'
+          git config user.email 'bill-updater@users.noreply.github.com'
+          git add bills.json
+          git diff --cached --quiet || (git commit -m '법안 업데이트' && git push)
