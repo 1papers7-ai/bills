@@ -1,10 +1,10 @@
-# 3시간마다 열린국회정보에서 대표발의 법안을 가져와 bills.json으로 저장합니다.
+# 1시간마다 열린국회정보에서 대표발의 법안을 가져와 bills.json으로 저장합니다.
 # 인증키는 이 파일에 적지 말고 저장소의 Settings > Secrets에 ASSEMBLY_KEY로 넣으세요.
 name: 법안 업데이트
 
 on:
   schedule:
-    - cron: '17 */3 * * *'
+    - cron: '17 * * * *'
   workflow_dispatch:
 
 permissions:
@@ -33,25 +33,32 @@ jobs:
           if not key:
               sys.exit('Settings > Secrets and variables > Actions에 ASSEMBLY_KEY를 넣어주세요.')
 
-          def ask(service, **params):
+          def ask(service, must=True, **params):
               query = urllib.parse.urlencode({'KEY': key, 'Type': 'json', 'pSize': 100, **params})
               request = urllib.request.Request(base + service + '?' + query, headers={'User-Agent': 'Mozilla/5.0 (compatible; bill-dashboard/1.0)'})
               reason = ''
-              for wait in (10, 30, 60, 120, 0):
+              for wait in (5, 20, 0):
                   try:
                       with urllib.request.urlopen(request, timeout=30) as response:
-                          return json.loads(response.read().decode('utf-8'))
+                          return json.loads(response.read().decode('utf-8')).get(service)
                   except Exception as e:
                       reason = type(e).__name__ + ' ' + str(getattr(e, 'code', ''))  # 주소에 키가 있으므로 전체 오류는 출력하지 않음
                       time.sleep(0 if os.environ.get('NO_WAIT') else wait)
-              # 국회 서버는 해외 서버의 연결을 받지 않을 때가 있음. 하루 안에 성공한 적이 있으면 다음 차례에 다시 시도
-              try:
-                  with open('bills.json', encoding='utf-8') as f:
-                      recent = time.time() - json.load(f)['updated'] / 1000 < 86400
-              except Exception:
-                  recent = False
-              print('::warning::열린국회정보에 연결하지 못했습니다: ' + reason)
-              sys.exit(0 if recent else 1)
+              if not must:
+                  return None
+              # 국회 서버는 해외 서버의 연결을 받지 않을 때가 있음. 직접 실행했으면 실패로 표시하고,
+              # 예약 실행이면 하루 안에 성공한 적이 있을 때 조용히 넘어가 다음 차례에 다시 시도
+              recent = time.time() - before.get('updated', 0) / 1000 < 86400
+              print('::error::국회 서버에 연결하지 못했습니다. Run workflow를 다시 눌러주세요. (' + reason + ')')
+              sys.exit(0 if recent and os.environ.get('GITHUB_EVENT_NAME') == 'schedule' else 1)
+
+          # 지난번에 저장한 자료. 일부 조회가 실패하면 그 부분은 지난 자료를 그대로 씀
+          try:
+              with open('bills.json', encoding='utf-8') as f:
+                  before = json.load(f)
+          except Exception:
+              before = {}
+          past = {b['DETAIL_LINK']: b for b in before.get('rows', [])}
 
           names = {'BILL_NO': 'BILL_NO', 'BILL_NAME': 'BILL_NM', 'DETAIL_LINK': 'LINK_URL', 'COMMITTEE': 'JRCMIT_NM', 'PROPOSE_DT': 'PPSL_DT',
                    'CMT_PROC_DT': 'JRCMIT_PROC_DT', 'CMT_PROC_RESULT_CD': 'JRCMIT_PROC_RSLT', 'LAW_SUBMIT_DT': 'LAW_CMMT_DT',
@@ -59,8 +66,20 @@ jobs:
                    'GVRN_TRSF_DT': 'GVRN_TRSF_DT', 'PROM_DT': 'PROM_DT', 'CHECKED': 'BILL_NO'}
 
           def detail(**params):
-              body = ask('ALLBILLV2', pIndex=1, ERACO='제' + os.environ['AGE'] + '대', **params).get('ALLBILLV2')
+              body = ask('ALLBILLV2', False, pIndex=1, ERACO='제' + os.environ['AGE'] + '대', **params)
               return body[1]['row'] if body else []
+
+          def meetings(bill_id):
+              # 위원회 회의 기록을 회의별로 묶고 회의록 주소를 붙임
+              body = ask('BILLJUDGECONF', False, pIndex=1, BILL_ID=bill_id)
+              if not body:
+                  return None
+              books = ask('VCONFBILLCONFLIST', False, pIndex=1, BILL_ID=bill_id)
+              url = {b['CONF_DT'].strip(): b['DOWN_URL'] for b in (books[1]['row'] if books else [])}
+              groups = {}
+              for m in body[1]['row']:
+                  groups.setdefault((m['JRCMIT_CONF_DT'], re.sub(r'^제\d+회 국회\([^)]*\) ', '', m['JRCMIT_CONF_NM'])), []).append(m['JRCMIT_CONF_RSLT'] or '')
+              return [{'d': d, 'n': n, 'r': '/'.join(r), 'u': url.get(d.replace('-', ''), '')} for (d, n), r in sorted(groups.items())]
 
           def law(name):
               return re.sub(r'(일부개정법률안|전부개정법률안|안)$', '', re.sub(r'\(대안\)$', '', name)).strip()
@@ -70,7 +89,7 @@ jobs:
 
           rows, total, page = [], 1, 1
           while len(rows) < total and page <= 10:
-              body = ask('nzmimeepazxkubdpn', pIndex=page, AGE=os.environ['AGE'], PROPOSER=member).get('nzmimeepazxkubdpn')
+              body = ask('nzmimeepazxkubdpn', pIndex=page, AGE=os.environ['AGE'], PROPOSER=member)
               if not body:
                   sys.exit('법안을 받지 못했습니다. 인증키가 맞는지 확인해 주세요.')
               total = body[0]['head'][0]['list_total_count']
@@ -81,12 +100,17 @@ jobs:
           for row in rows:
               bill = {k: row[k] for k in keep if row.get(k)}
               bill['partners'] = len(row['PUBL_PROPOSER'].split(',')) if row.get('PUBL_PROPOSER') else 0
+              old = past.get(row['DETAIL_LINK'], {})
+              if row.get('CMT_PRESENT_DT') or row.get('CMT_PROC_DT'):
+                  bill['CONF'] = meetings(row['BILL_ID']) or old.get('CONF') or []
               result = row.get('PROC_RESULT') or row.get('CMT_PROC_RESULT_CD') or ''
               if '가결' in (row.get('PROC_RESULT') or ''):
                   # 본회의를 통과한 법안은 정부이송일과 공포일도 확인
                   found = detail(BILL_NO=row['BILL_NO'])
-                  bill['CHECKED'] = '1'
-                  bill.update({k: found[0][k] for k in ('GVRN_TRSF_DT', 'PROM_DT') if found and found[0].get(k)})
+                  found = found[0] if found else old if old.get('CHECKED') else None
+                  if found:
+                      bill['CHECKED'] = '1'
+                      bill.update({k: found[k] for k in ('GVRN_TRSF_DT', 'PROM_DT') if found.get(k)})
               elif result == '대안반영폐기':
                   # 법 이름이 같고 같은 날 위원회에서 의결된 대안을 찾음
                   found = [a for a in detail(BILL_NM=law(row['BILL_NAME'])) if a['BILL_NM'].endswith('(대안)')
@@ -94,6 +118,8 @@ jobs:
                   bill['CHECKED'] = '1'
                   if len(found) == 1:
                       bill['ALT'] = {k: found[0][v] for k, v in names.items() if found[0].get(v)}
+                  elif old.get('ALT'):
+                      bill['ALT'] = old['ALT']
               bills.append(bill)
           with open('bills.json', 'w', encoding='utf-8') as f:
               json.dump({'name': member, 'total': total, 'updated': int(time.time() * 1000), 'rows': bills}, f, ensure_ascii=False, indent=1)
@@ -106,4 +132,3 @@ jobs:
           git config user.email 'bill-updater@users.noreply.github.com'
           git add bills.json
           git diff --cached --quiet || (git commit -m '법안 업데이트' && git push)
-          
