@@ -23,12 +23,13 @@ jobs:
           AGE: '22'
         run: |
           cat > /tmp/bills.py <<'PY'
-          import json, os, sys, time, urllib.parse, urllib.request
+          import json, os, re, sys, time, urllib.parse, urllib.request
 
           key, member = os.environ.get('ASSEMBLY_KEY', '').strip(), os.environ['MEMBER']
           base = os.environ.get('API_BASE', 'https://open.assembly.go.kr') + '/portal/openapi/'
           keep = ['BILL_NAME', 'DETAIL_LINK', 'COMMITTEE', 'PROPOSE_DT', 'RST_PROPOSER', 'PROC_RESULT', 'PROC_DT', 'LAW_PROC_DT',
-                  'LAW_PRESENT_DT', 'LAW_SUBMIT_DT', 'CMT_PROC_DT', 'CMT_PRESENT_DT', 'COMMITTEE_DT']
+                  'LAW_PRESENT_DT', 'LAW_SUBMIT_DT', 'CMT_PROC_DT', 'CMT_PRESENT_DT', 'COMMITTEE_DT',
+                  'CMT_PROC_RESULT_CD', 'BILL_NO']
           if not key:
               sys.exit('Settings > Secrets and variables > Actions에 ASSEMBLY_KEY를 넣어주세요.')
 
@@ -52,6 +53,21 @@ jobs:
               print('::warning::열린국회정보에 연결하지 못했습니다: ' + reason)
               sys.exit(0 if recent else 1)
 
+          names = {'BILL_NO': 'BILL_NO', 'BILL_NAME': 'BILL_NM', 'DETAIL_LINK': 'LINK_URL', 'COMMITTEE': 'JRCMIT_NM', 'PROPOSE_DT': 'PPSL_DT',
+                   'CMT_PROC_DT': 'JRCMIT_PROC_DT', 'CMT_PROC_RESULT_CD': 'JRCMIT_PROC_RSLT', 'LAW_SUBMIT_DT': 'LAW_CMMT_DT',
+                   'LAW_PRESENT_DT': 'LAW_PRSNT_DT', 'LAW_PROC_DT': 'LAW_PROC_DT', 'PROC_RESULT': 'RGS_CONF_RSLT', 'PROC_DT': 'RGS_RSLN_DT',
+                   'GVRN_TRSF_DT': 'GVRN_TRSF_DT', 'PROM_DT': 'PROM_DT', 'CHECKED': 'BILL_NO'}
+
+          def detail(**params):
+              body = ask('ALLBILLV2', pIndex=1, ERACO='제' + os.environ['AGE'] + '대', **params).get('ALLBILLV2')
+              return body[1]['row'] if body else []
+
+          def law(name):
+              return re.sub(r'(일부개정법률안|전부개정법률안|안)$', '', re.sub(r'\(대안\)$', '', name)).strip()
+
+          def same(name):
+              return re.sub(r'\s', '', law(name))
+
           rows, total, page = [], 1, 1
           while len(rows) < total and page <= 10:
               body = ask('nzmimeepazxkubdpn', pIndex=page, AGE=os.environ['AGE'], PROPOSER=member).get('nzmimeepazxkubdpn')
@@ -65,12 +81,19 @@ jobs:
           for row in rows:
               bill = {k: row[k] for k in keep if row.get(k)}
               bill['partners'] = len(row['PUBL_PROPOSER'].split(',')) if row.get('PUBL_PROPOSER') else 0
-              # 본회의를 통과한 법안은 정부이송일과 공포일도 확인
+              result = row.get('PROC_RESULT') or row.get('CMT_PROC_RESULT_CD') or ''
               if '가결' in (row.get('PROC_RESULT') or ''):
-                  after = ask('ALLBILLV2', pIndex=1, ERACO='제' + os.environ['AGE'] + '대', BILL_NO=row['BILL_NO']).get('ALLBILLV2')
-                  if after:
-                      bill['CHECKED'] = '1'
-                      bill.update({k: after[1]['row'][0][k] for k in ('GVRN_TRSF_DT', 'PROM_DT') if after[1]['row'][0].get(k)})
+                  # 본회의를 통과한 법안은 정부이송일과 공포일도 확인
+                  found = detail(BILL_NO=row['BILL_NO'])
+                  bill['CHECKED'] = '1'
+                  bill.update({k: found[0][k] for k in ('GVRN_TRSF_DT', 'PROM_DT') if found and found[0].get(k)})
+              elif result == '대안반영폐기':
+                  # 법 이름이 같고 같은 날 위원회에서 의결된 대안을 찾음
+                  found = [a for a in detail(BILL_NM=law(row['BILL_NAME'])) if a['BILL_NM'].endswith('(대안)')
+                           and a.get('JRCMIT_PROC_DT') == row.get('CMT_PROC_DT') and same(a['BILL_NM']) == same(row['BILL_NAME'])]
+                  bill['CHECKED'] = '1'
+                  if len(found) == 1:
+                      bill['ALT'] = {k: found[0][v] for k, v in names.items() if found[0].get(v)}
               bills.append(bill)
           with open('bills.json', 'w', encoding='utf-8') as f:
               json.dump({'name': member, 'total': total, 'updated': int(time.time() * 1000), 'rows': bills}, f, ensure_ascii=False, indent=1)
@@ -83,3 +106,4 @@ jobs:
           git config user.email 'bill-updater@users.noreply.github.com'
           git add bills.json
           git diff --cached --quiet || (git commit -m '법안 업데이트' && git push)
+          
