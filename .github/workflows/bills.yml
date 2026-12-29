@@ -21,6 +21,11 @@ jobs:
           ASSEMBLY_KEY: ${{ secrets.ASSEMBLY_KEY }}
           MEMBER: 임문영
           AGE: '22'
+          # 의안정보시스템에서 접수를 확인했지만 공개 데이터 목록에는 아직 없는 법안. 목록에 올라오면 자동으로 목록 쪽 자료를 씁니다.
+          # 형식: 의안번호|법안 이름|제안일|공동발의 의원 수(대표발의 제외)
+          EXTRA: |
+            2224490|전남광주통합특별시 설치를 위한 특별법 일부개정법률안|2026-12-29|15
+            2224500|지식재산 기본법 일부개정법률안|2026-12-29|13
         run: |
           cat > /tmp/bills.py <<'PY'
           import json, os, re, sys, time, urllib.parse, urllib.request
@@ -121,9 +126,50 @@ jobs:
                   elif old.get('ALT'):
                       bill['ALT'] = old['ALT']
               bills.append(bill)
+          # 방금 발의해 '발의법률안' 목록에 아직 없는 법안을 다른 목록에서 찾아 먼저 보여줌
+          have, early = {b['BILL_NO'] for b in bills}, {}
+          since = time.strftime('%Y-%m-%d', time.gmtime(time.time() - 30 * 86400))
+
+          def add_early(no, name, date, partners, found):
+              if no in have or not name:
+                  return
+              bill = {'BILL_NO': no, 'BILL_NAME': name, 'PROPOSE_DT': date, 'RST_PROPOSER': member, 'partners': partners, 'EARLY': '1'}
+              bill['DETAIL_LINK'] = found.get('LINK_URL') or 'https://likms.assembly.go.kr/bill/#' + no
+              for k, v in {**names, 'COMMITTEE_DT': 'JRCMIT_CMMT_DT', 'CMT_PRESENT_DT': 'JRCMIT_PRSNT_DT'}.items():
+                  if found.get(v) and k not in ('BILL_NO', 'BILL_NAME', 'DETAIL_LINK', 'PROPOSE_DT', 'CHECKED'):
+                      bill[k] = found[v]
+              early[no] = bill
+
+          for b in before.get('rows', []):
+              if b.get('EARLY') and b['PROPOSE_DT'] >= since and b['BILL_NO'] not in have:
+                  early[b['BILL_NO']] = b
+          for service in ('ALLBILLV2', 'BILLRCP'):
+              try:
+                  body = ask(service, False, pIndex=1, ERACO='제' + os.environ['AGE'] + '대', PPSR_NM=member)
+                  for r in body[1]['row'] if body else []:
+                      who = next((v for v in r.values() if isinstance(v, str) and re.search(r'(^|\()' + member + r'의원', v)), '')
+                      name = re.sub(r'\([^()]*의원[^()]*\)$', '', r.get('BILL_NM') or '').strip()
+                      if who and name.endswith('법률안') and (r.get('PPSL_DT') or '') >= since:
+                          n = re.search(r'등\s*(\d+)인', who)
+                          add_early(str(r['BILL_NO']), name, r['PPSL_DT'], int(n[1]) - 1 if n else 0, r)
+              except Exception as e:
+                  print(service, '새 법안 확인은 건너뜀:', type(e).__name__)
+          for line in os.environ.get('EXTRA', '').splitlines():
+              part = [p.strip() for p in line.split('|')]
+              if len(part) == 4 and part[0] not in have:
+                  try:
+                      found = detail(BILL_NO=part[0])
+                  except Exception:
+                      found = []
+                  found = [r for r in found if str(r.get('BILL_NO')) == part[0]]
+                  if found or part[0] not in early:
+                      add_early(part[0], part[1], part[2], int(part[3]), found[0] if found else {})
+          bills = sorted(early.values(), key=lambda b: b['BILL_NO'], reverse=True) + bills
+          total += len(early)
+
           with open('bills.json', 'w', encoding='utf-8') as f:
               json.dump({'name': member, 'total': total, 'updated': int(time.time() * 1000), 'rows': bills}, f, ensure_ascii=False, indent=1)
-          print(f'{member} 대표발의 {total}건 저장')
+          print(f'{member} 대표발의 {total}건 저장 (목록 반영 전 {len(early)}건 포함)')
           PY
           python3 /tmp/bills.py
       - name: 저장
