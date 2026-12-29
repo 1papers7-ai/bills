@@ -22,10 +22,10 @@ jobs:
           MEMBER: 임문영
           AGE: '22'
           # 의안정보시스템에서 접수를 확인했지만 공개 데이터 목록에는 아직 없는 법안. 목록에 올라오면 자동으로 목록 쪽 자료를 씁니다.
-          # 형식: 의안번호|법안 이름|제안일|공동발의 의원 수(대표발의 제외)
+          # 형식: 의안번호|법안 이름|제안일|공동발의 의원 수(대표발의 제외)|의안정보시스템 주소의 billId
           EXTRA: |
-            2224490|전남광주통합특별시 설치를 위한 특별법 일부개정법률안|2026-12-29|15
-            2224500|지식재산 기본법 일부개정법률안|2026-12-29|13
+            2224490|전남광주통합특별시 설치를 위한 특별법 일부개정법률안|2026-12-29|15|PRC_B38AAFB81533440FB925E0A8AE4CAD
+            2224500|지식재산 기본법 일부개정법률안|2026-12-29|13|PRC_74117372736748CBAB1955C1EBE7F7
         run: |
           cat > /tmp/bills.py <<'PY'
           import json, os, re, sys, time, urllib.parse, urllib.request
@@ -134,7 +134,9 @@ jobs:
               if no in have or not name:
                   return
               bill = {'BILL_NO': no, 'BILL_NAME': name, 'PROPOSE_DT': date, 'RST_PROPOSER': member, 'partners': partners, 'EARLY': '1'}
-              bill['DETAIL_LINK'] = found.get('LINK_URL') or 'https://likms.assembly.go.kr/bill/#' + no
+              bill['DETAIL_LINK'] = found.get('LINK_URL') or (
+                  'https://likms.assembly.go.kr/bill/bi/billDetailPage.do?billId=' + found['BILL_ID'] if found.get('BILL_ID')
+                  else 'https://likms.assembly.go.kr/bill/bi/bill/sch/detailedSchPage.do?detailedTab=billDtl#' + no)
               for k, v in {**names, 'COMMITTEE_DT': 'JRCMIT_CMMT_DT', 'CMT_PRESENT_DT': 'JRCMIT_PRSNT_DT'}.items():
                   if found.get(v) and k not in ('BILL_NO', 'BILL_NAME', 'DETAIL_LINK', 'PROPOSE_DT', 'CHECKED'):
                       bill[k] = found[v]
@@ -156,14 +158,14 @@ jobs:
                   print(service, '새 법안 확인은 건너뜀:', type(e).__name__)
           for line in os.environ.get('EXTRA', '').splitlines():
               part = [p.strip() for p in line.split('|')]
-              if len(part) == 4 and part[0] not in have:
+              if len(part) == 5 and part[0] not in have:
                   try:
                       found = detail(BILL_NO=part[0])
                   except Exception:
                       found = []
                   found = [r for r in found if str(r.get('BILL_NO')) == part[0]]
-                  if found or part[0] not in early:
-                      add_early(part[0], part[1], part[2], int(part[3]), found[0] if found else {})
+                  link = {'LINK_URL': 'https://likms.assembly.go.kr/bill/bi/billDetailPage.do?billId=' + part[4]}
+                  add_early(part[0], part[1], part[2], int(part[3]), {**(found[0] if found else {}), **link})
           bills = sorted(early.values(), key=lambda b: b['BILL_NO'], reverse=True) + bills
           total += len(early)
 
