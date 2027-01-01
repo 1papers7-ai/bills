@@ -1,7 +1,7 @@
 {
  "name": "임문영",
  "total": 17,
- "updated": 1798836714940,
+ "updated": 1798840058960,
  "rows": [
   {
    "BILL_NAME": "지식재산 기본법 일부개정법률안",
@@ -154,7 +154,7 @@
     {
      "d": "2026-11-18",
      "n": "제8차 전체회의",
-     "r": "상정/검토보고/대체토론/소위회부/제안설명",
+     "r": "상정/제안설명/검토보고/대체토론/소위회부",
      "u": "https://record.assembly.go.kr/assembly/viewer/minutes/download/pdf.do?id=57794"
     }
    ]
